@@ -1,0 +1,4 @@
+pytchat==0.5.5
+httpx==0.28.1
+PyQt6==6.12.0
+keyboard==0.13.5

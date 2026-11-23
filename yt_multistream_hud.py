@@ -1,0 +1,1344 @@
+#!/usr/bin/env python3
+"""
+yt_multistream_hud.py
+
+Transparent, always-on-top gaming HUD that merges live chat and concurrent
+viewer counts from a Horizontal and a Vertical (Shorts) YouTube live stream.
+Given a channel instead, it follows every stream that channel has live at once
+(tagged L1, L2, L3, ...).
+
+Quota-free:
+  * Chat    -> pytchat (YouTube InnerTube live-chat feed)
+  * Viewers -> scraped from the public watch page every 15 s
+
+One window, two pages: Settings (stream URLs, opacity, font) and Chat. The
+chat page's Back button opens Settings; "Start" goes back to chat without saving.
+"Save config" is the only button that writes config.json.
+
+Files next to this script:
+  * config.json -> stream inputs, opacity and font size, loaded on launch
+  * logs/chat_logs/<YYYY-MM-DD>/<YYYY-MM-DD_HH-MM-SS>_<tag>_<videoId>.log -> chat, one
+    file per stream, named by when the HUD started reading it
+  * logs/sys_logs/<YYYY-MM-DD>/<YYYY-MM-DD_HH-MM-SS>.log -> app events and errors, one file per run
+  The day folder runs 04:00 -> 03:59, so a session after midnight stays in the evening's folder.
+
+Hotkey (default Ctrl+Shift+O, changeable in Settings) toggles Locked (click-through) /
+Edit mode. In Edit mode the
+"Drag" button on both pages switches between Draggable and Fixed (no move/resize).
+The tray icon offers the same toggle plus Settings, Clear chat and Quit.
+"""
+
+import ctypes
+import html
+import itertools
+import json
+import logging
+import os
+import re
+import sys
+import threading
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import NamedTuple
+
+import httpx
+import pytchat
+from PyQt6.QtCore import (
+    QEvent, QObject, QSettings, Qt, QtMsgType, QTimer, QUrl, pyqtSignal, qInstallMessageHandler,
+)
+from PyQt6.QtGui import (
+    QAction, QColor, QIcon, QImage, QKeySequence, QPainter, QPixmap, QTextCursor, QTextDocument,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QKeySequenceEdit,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+try:
+    import keyboard
+except ImportError:
+    keyboard = None
+
+# pytchat finds a video's channel id on the embed / mobile pages, which YouTube no
+# longer fills in (-> InvalidVideoIdException on valid lives). Fall back to the desktop
+# watch page, where the first "channelId" is the video owner's.
+_pytchat_get_channelid = pytchat.util.get_channelid
+_WATCH_CHANNEL_ID = re.compile(r'"channelId":"(UC[\w-]{22})"')
+
+
+def _get_channelid(client, video_id):
+    try:
+        return _pytchat_get_channelid(client, video_id)
+    except pytchat.exceptions.InvalidVideoIdException:
+        resp = client.get(f"https://www.youtube.com/watch?v={video_id}", headers=pytchat.config.headers)
+        match = _WATCH_CHANNEL_ID.search(resp.text)
+        if match is None:
+            raise
+        return match.group(1)
+
+
+pytchat.util.get_channelid = _get_channelid
+
+# --------------------------------------------------------------------------- #
+# Constants
+# --------------------------------------------------------------------------- #
+HORIZONTAL_COLOR = "#38bdf8"  # cyan
+VERTICAL_COLOR = "#f43f5e"    # rose
+EDIT_BORDER_COLOR = "#38bdf8"
+# Colors for channel lives L1, L2, ... (cycled if a channel has more).
+LIVE_COLORS = ("#facc15", "#4ade80", "#c084fc", "#fb923c", "#2dd4bf", "#f472b6")
+TEXT_COLOR = "#ffffff"
+AUTHOR_COLOR = "#e2e8f0"
+SYSTEM_COLOR = "#cbd5e1"
+MAX_CHANNEL_LIVES = 10  # each live costs two polling threads
+
+DEFAULT_HOTKEY = "ctrl+shift+o"  # `keyboard` library format
+# Qt key names (lowercased) that the `keyboard` library spells differently.
+_QT_TO_KEYBOARD_KEYS = {
+    "pgup": "page up", "pgdown": "page down", "ins": "insert", "del": "delete", "return": "enter",
+    "meta": "windows", "print": "print screen", "scrolllock": "scroll lock", "capslock": "caps lock",
+    "numlock": "num lock",
+}
+_KEYBOARD_TO_QT_KEYS = {v: k for k, v in _QT_TO_KEYBOARD_KEYS.items()}
+MAX_CHAT_MESSAGES = 150
+CHAT_RETRY_SECONDS = 5
+CHAT_QUICK_RECONNECT_SECONDS = 1  # after a drop on a chat that was working
+CHAT_FAILS_BEFORE_NOTICE = 3      # silent reconnects before saying "unavailable"
+VIEWER_POLL_SECONDS = 15
+CHANNEL_POLL_SECONDS = 15
+DEFAULT_OPACITY = 0.55
+DEFAULT_FONT_SIZE = 13
+FONT_SIZE_RANGE = (9, 24)
+OPACITY_RANGE = (10, 90)  # percent
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+CHAT_LOG_DIR = APP_DIR / "logs" / "chat_logs"
+SYS_LOG_DIR = APP_DIR / "logs" / "sys_logs"
+LOG_DAY_START_HOUR = 4  # a log day runs 04:00 -> 03:59, so a stream past midnight stays in one day
+
+logger = logging.getLogger("hud")
+
+# (tag, color, config key, label) for the two stream inputs.
+STREAM_INPUTS = (
+    ("H", HORIZONTAL_COLOR, "horizontal", "Horizontal stream"),
+    ("V", VERTICAL_COLOR, "vertical", "Vertical / Shorts stream"),
+)
+DEFAULT_CONFIG = {
+    "horizontal": "",
+    "vertical": "",
+    "opacity": DEFAULT_OPACITY,
+    "font_size": DEFAULT_FONT_SIZE,
+    "draggable": True,
+    "hotkey": DEFAULT_HOTKEY,
+}
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_LAYERED = 0x00080000
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+_VIDEO_ID = r"[A-Za-z0-9_-]{11}"
+_VIDEO_ID_IN_URL = re.compile(
+    r"(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/)(" + _VIDEO_ID + r")(?![A-Za-z0-9_-])"
+)
+_HANDLE = re.compile(r"@[A-Za-z0-9._-]{3,30}")
+_CHANNEL_IN_URL = re.compile(r"youtube\.com/(@[A-Za-z0-9._-]{3,30}|channel/UC[A-Za-z0-9_-]{22}|c/[A-Za-z0-9._-]+)")
+# A channel's /live page is the watch page of its current (or next scheduled)
+# broadcast; when nothing is live the canonical link points at the channel.
+_LIVE_CANONICAL = re.compile(
+    r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=(' + _VIDEO_ID + r')"'
+)
+_INITIAL_DATA = re.compile(r"var ytInitialData = (\{.*?\});</script>", re.DOTALL)
+
+# Ordered from most to least specific. All capture a number.
+_WATCHING_NOW = re.compile(r'"text"\s*:\s*"([\d,.]+)"\s*\}\s*,\s*\{\s*"text"\s*:\s*"\s*watching now')
+_WATCHING_NOW_PLAIN = re.compile(r'([\d,.]+)\s+watching now')
+_CONCURRENT = re.compile(r'"concurrentViewers"\s*:\s*"?(\d+)')
+# originalViewCount is the concurrent count only while the video is live;
+# on a VOD it is the lifetime view count, so it is gated on isLiveNow.
+_ORIGINAL_VIEWS = re.compile(r'"originalViewCount"\s*:\s*"(\d+)"')
+_LIKE_COUNT = re.compile(r'"likeCount"\s*:\s*"?(\d+)')
+_LIKE_COUNT_TEXT = re.compile(r'like this video along with ([\d,]+) other people')
+
+# Emote resource keys stay unique across engine restarts (stream changes).
+_EMOJI_KEY_NUMBERS = itertools.count()
+
+
+class Stream(NamedTuple):
+    tag: str
+    color: str
+    video_id: str | None     # fixed video, or None when following a channel
+    channel_url: str | None  # e.g. https://www.youtube.com/@handle
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def extract_video_id(text):
+    """Return the 11-char video ID from a URL or bare ID, else None."""
+    text = text.strip()
+    if re.fullmatch(_VIDEO_ID, text):
+        return text
+    match = _VIDEO_ID_IN_URL.search(text)
+    return match.group(1) if match else None
+
+
+def extract_channel_url(text):
+    """Return a channel URL for '@handle' or a channel link, else None."""
+    text = text.strip()
+    if _HANDLE.fullmatch(text):
+        return f"https://www.youtube.com/{text}"
+    match = _CHANNEL_IN_URL.search(text)
+    return f"https://www.youtube.com/{match.group(1)}" if match else None
+
+
+def add_text_halo(widget):
+    """Dark glow behind a widget's text so it stays readable on bright game scenes."""
+    effect = QGraphicsDropShadowEffect(widget)
+    effect.setOffset(1, 1)
+    effect.setBlurRadius(3)
+    effect.setColor(QColor(0, 0, 0, 255))
+    widget.setGraphicsEffect(effect)
+
+
+def make_session():
+    session = httpx.Client(
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+    )
+    session.cookies.set("CONSENT", "YES+1", domain=".youtube.com")  # skip EU consent wall
+    return session
+
+
+def _iter_dicts(node):
+    """Yield every dict nested anywhere inside parsed JSON, in document order."""
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            yield item
+            stack.extend(reversed(list(item.values())))
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+
+
+def _is_live_item(item):
+    """True if a streams-tab video entry carries the red LIVE badge."""
+    for node in _iter_dicts(item):
+        badge = node.get("thumbnailBadgeViewModel")            # current layout
+        if badge and badge.get("badgeStyle") == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE":
+            return True
+        overlay = node.get("thumbnailOverlayTimeStatusRenderer")  # older layout
+        if overlay and overlay.get("style") == "LIVE":
+            return True
+    return False
+
+
+def find_live_video_ids(session, channel_url):
+    """Return IDs of all streams the channel is live on right now (page order)."""
+    response = session.get(f"{channel_url}/streams", params={"hl": "en"}, timeout=10)
+    response.raise_for_status()
+    ids = []
+    match = _INITIAL_DATA.search(response.text)
+    if match:
+        for node in _iter_dicts(json.loads(match.group(1))):
+            lockup = node.get("lockupViewModel")
+            renderer = node.get("videoRenderer")
+            if lockup:
+                video_id = lockup.get("contentId")
+                item = lockup
+            elif renderer:
+                video_id = renderer.get("videoId")
+                item = renderer
+            else:
+                continue
+            if video_id and video_id not in ids and _is_live_item(item):
+                ids.append(video_id)
+    if not ids:
+        # Fallback if the streams tab layout changes: /live shows one stream.
+        response = session.get(f"{channel_url}/live", params={"hl": "en"}, timeout=10)
+        response.raise_for_status()
+        match = _LIVE_CANONICAL.search(response.text)
+        if match and '"isLiveNow":true' in response.text:
+            ids.append(match.group(1))
+    return ids
+
+
+def parse_like_count(page):
+    """Like count from a watch-page HTML payload, or -1 if hidden / not found."""
+    match = _LIKE_COUNT.search(page) or _LIKE_COUNT_TEXT.search(page)
+    return int(match.group(1).replace(",", "")) if match else -1
+
+
+def parse_viewer_count(page):
+    """Extract the concurrent viewer count from a watch-page HTML payload (0 if absent)."""
+    for pattern in (_WATCHING_NOW, _WATCHING_NOW_PLAIN, _CONCURRENT):
+        match = pattern.search(page)
+        if match:
+            return int(re.sub(r"[^\d]", "", match.group(1)) or 0)
+    if '"isLiveNow":true' in page:
+        match = _ORIGINAL_VIEWS.search(page)
+        if match:
+            return int(match.group(1))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Config file and chat logs
+# --------------------------------------------------------------------------- #
+def load_config():
+    """Read config.json; missing or broken values fall back to defaults."""
+    config = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        logger.info("no %s yet, using defaults", CONFIG_PATH.name)
+        data = {}
+    except (OSError, ValueError) as exc:
+        logger.error("could not read %s, using defaults: %s", CONFIG_PATH.name, exc)
+        data = {}
+    if isinstance(data, dict):
+        if isinstance(data.get("draggable"), bool):
+            config["draggable"] = data["draggable"]
+        for key in ("horizontal", "vertical"):
+            if isinstance(data.get(key), str):
+                config[key] = data[key].strip()
+        if isinstance(data.get("hotkey"), str):
+            config["hotkey"] = data["hotkey"].strip().lower()  # "" = no hotkey
+        try:
+            config["opacity"] = float(data.get("opacity", config["opacity"]))
+            config["font_size"] = int(data.get("font_size", config["font_size"]))
+        except (TypeError, ValueError):
+            pass
+    low, high = OPACITY_RANGE
+    config["opacity"] = min(high / 100, max(low / 100, config["opacity"]))
+    config["font_size"] = min(FONT_SIZE_RANGE[1], max(FONT_SIZE_RANGE[0], config["font_size"]))
+    return config
+
+
+def save_config(config):
+    """Overwrite config.json (write to a temp file first so a crash can't corrupt it)."""
+    temp = CONFIG_PATH.with_suffix(".json.tmp")
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump({key: config[key] for key in DEFAULT_CONFIG}, f, indent=2, ensure_ascii=False)
+    os.replace(temp, CONFIG_PATH)
+    logger.info("saved %s: %s", CONFIG_PATH.name, {key: config[key] for key in DEFAULT_CONFIG})
+
+
+def parse_streams(config):
+    """Return (streams, error) from the config's stream inputs; blank inputs are skipped."""
+    streams = []
+    for tag, color, key, _ in STREAM_INPUTS:
+        raw = config.get(key, "").strip()
+        if not raw:
+            continue
+        video_id = extract_video_id(raw)
+        channel_url = None if video_id else extract_channel_url(raw)
+        if video_id is None and channel_url is None:
+            return None, (
+                f'[{tag}] "{raw}" is not a YouTube URL, video ID or @channel. '
+                "Stream keys can't read chat; copy the live video's URL instead."
+            )
+        streams.append(Stream(tag, color, video_id, channel_url))
+    return streams, None
+
+
+def hotkey_from_sequence(sequence):
+    """QKeySequence (one key combo) -> `keyboard` hotkey text like 'ctrl+shift+o'; '' if empty."""
+    text = sequence.toString(QKeySequence.SequenceFormat.PortableText).lower()
+    return "+".join(_QT_TO_KEYBOARD_KEYS.get(part, part) for part in text.split("+")) if text else ""
+
+
+def sequence_from_hotkey(hotkey):
+    """`keyboard` hotkey text -> QKeySequence for the Settings field."""
+    text = "+".join(_KEYBOARD_TO_QT_KEYS.get(part, part) for part in hotkey.split("+")) if hotkey else ""
+    return QKeySequence.fromString(text, QKeySequence.SequenceFormat.PortableText)
+
+
+def log_day_dir(base, now):
+    """Day folder (YYYY-MM-DD) for a log started at `now`; before 04:00 counts as the previous day."""
+    return base / f"{now - timedelta(hours=LOG_DAY_START_HOUR):%Y-%m-%d}"
+
+
+class ChatLog:
+    """Write one stream's chat to logs/chat_logs/<log day>/<start date_time>_<tag>_<videoId>.log.
+
+    The name carries the date and time the HUD started reading this stream, so
+    every stream (and every run) gets its own file; reconnects keep the same file.
+    """
+
+    def __init__(self, tag, video_id):
+        now = datetime.now()
+        self._folder = log_day_dir(CHAT_LOG_DIR, now)
+        self._name = f"{now:%Y-%m-%d_%H-%M-%S}_{tag}_{video_id}.log"
+        self._file = None
+
+    def write(self, text):
+        now = datetime.now()
+        try:
+            if self._file is None:
+                self._folder.mkdir(parents=True, exist_ok=True)
+                self._file = open(self._folder / self._name, "a", encoding="utf-8", buffering=1)
+            self._file.write(f"[{now:%Y-%m-%d %H:%M:%S}] {text}\n")
+        except OSError as exc:
+            logger.error("could not write chat log %s: %s", self._name, exc)
+            self.close()  # drop this line, retry opening next time
+
+    def close(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+# --------------------------------------------------------------------------- #
+# Data engine (background daemon threads -> Qt signals)
+# --------------------------------------------------------------------------- #
+class DataEngine(QObject):
+    chat_message = pyqtSignal(str, str, str, object)  # tag, color, author, message parts
+    emoji_image = pyqtSignal(str, bytes)            # resource key, image bytes (channel emotes)
+    system_message = pyqtSignal(str, str, str)      # tag, color, text
+    viewer_count = pyqtSignal(str, int, int)        # tag, viewers, likes (-1 = unknown)
+    stream_removed = pyqtSignal(str)                # tag of a channel live that ended
+
+    def __init__(self, streams):
+        super().__init__()
+        self._streams = streams
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        # Lives found on channels: video ID -> (Stream, its own stop event).
+        self._channel_lives = {}
+        self._fixed_ids = {s.video_id for s in streams if s.video_id}
+        self._emoji_lock = threading.Lock()
+        self._emoji_keys = {}  # emote URL -> resource key, or None if download failed
+
+    def start(self):
+        for stream in self._streams:
+            if stream.video_id:
+                self._watch(stream, self._stop)
+            else:
+                threading.Thread(
+                    target=self._channel_loop, args=(stream,), name=f"channel-{stream.tag}", daemon=True
+                ).start()
+
+    def stop(self):
+        self._stop.set()
+        with self._lock:
+            for _, stop in self._channel_lives.values():
+                stop.set()
+
+    def _watch(self, stream, stop):
+        name = f"{stream.tag}-{stream.video_id}"
+        threading.Thread(target=self._chat_loop, args=(stream, stop), name=f"chat-{name}", daemon=True).start()
+        threading.Thread(target=self._viewer_loop, args=(stream, stop), name=f"views-{name}", daemon=True).start()
+
+    def _next_live_stream(self, video_id):
+        """Build a Stream with the lowest free L-number. Caller holds the lock."""
+        used = {s.tag for s, _ in self._channel_lives.values()}
+        n = 1
+        while f"L{n}" in used:
+            n += 1
+        return Stream(f"L{n}", LIVE_COLORS[(n - 1) % len(LIVE_COLORS)], video_id, None)
+
+    def _channel_loop(self, channel):
+        """Poll a channel and keep one chat/viewer watcher per ongoing live."""
+        session = make_session()
+        mine = set()     # video IDs this channel input owns
+        offline = None   # only announce changes
+        failing = False  # only log the first of a run of failed polls
+        while not self._stop.is_set():
+            try:
+                found = find_live_video_ids(session, channel.channel_url)
+            except (httpx.HTTPError, ValueError) as exc:
+                if not failing:
+                    logger.warning("[%s] checking %s failed: %r", channel.tag, channel.channel_url, exc)
+                failing = True
+                self._stop.wait(CHANNEL_POLL_SECONDS)  # network hiccup: keep current lives
+                continue
+            if failing:
+                logger.info("[%s] checking %s works again", channel.tag, channel.channel_url)
+            failing = False
+            found = [v for v in found if v not in self._fixed_ids][:MAX_CHANNEL_LIVES]
+
+            with self._lock:
+                for video_id in mine - set(found):
+                    stream, stop = self._channel_lives.pop(video_id)
+                    stop.set()
+                    self.system_message.emit(stream.tag, stream.color, f"stream ended ({video_id})")
+                    logger.info("[%s] stream ended: %s", stream.tag, video_id)
+                    self.stream_removed.emit(stream.tag)
+                mine &= set(found)
+                for video_id in found:
+                    if video_id in self._channel_lives:  # new here, or owned by another input
+                        continue
+                    stream = self._next_live_stream(video_id)
+                    stop = threading.Event()
+                    self._channel_lives[video_id] = (stream, stop)
+                    mine.add(video_id)
+                    self.system_message.emit(stream.tag, stream.color, f"live found ({video_id})")
+                    logger.info("[%s] live found on %s: %s", stream.tag, channel.channel_url, video_id)
+                    self._watch(stream, stop)
+
+            if not found and offline is not True:
+                self.system_message.emit(
+                    channel.tag, channel.color, f"channel not live, checking every {CHANNEL_POLL_SECONDS}s"
+                )
+                logger.info("[%s] %s is not live", channel.tag, channel.channel_url)
+            offline = not found
+            self._stop.wait(CHANNEL_POLL_SECONDS)
+
+    def _message_parts(self, item, client):
+        """Turn a pytchat item into text / (key, alt) image parts with real emojis."""
+        parts = []
+        for run in getattr(item, "messageEx", None) or [item.message]:
+            if isinstance(run, str):
+                parts.append(run)
+            elif not run.get("id", "").isascii():
+                parts.append(run["id"])  # standard emoji: its ID is the emoji itself
+            else:
+                key = self._emoji_key(run.get("url") or "", client)
+                parts.append((key, run.get("txt", "")) if key else run.get("txt", ""))
+        return parts
+
+    def _emoji_key(self, url, client):
+        """Download a channel emote once; return its resource key or None."""
+        if url.startswith("//"):
+            url = "https:" + url
+        with self._emoji_lock:
+            if url in self._emoji_keys:
+                return self._emoji_keys[url]
+            key = f"emoji:{next(_EMOJI_KEY_NUMBERS)}"
+            self._emoji_keys[url] = None  # reserve; another thread sees text until ready
+        try:
+            response = client.get(url, timeout=10)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.warning("emote download failed (%s): %r", url, exc)
+            return None
+        self.emoji_image.emit(key, response.content)  # queued before the message
+        with self._emoji_lock:
+            self._emoji_keys[url] = key
+        return key
+
+    def _chat_loop(self, stream, stop):
+        state = None  # "connected" | "waiting"; only announce transitions
+        log = ChatLog(stream.tag, stream.video_id)
+
+        def announce(new_state, text):
+            nonlocal state
+            if state != new_state and not stop.is_set():
+                state = new_state
+                self.system_message.emit(stream.tag, stream.color, text)
+                log.write(f"* {text}")
+                logger.log(logging.INFO if new_state == "connected" else logging.ERROR, "[%s] %s", stream.tag, text)
+
+        # Own HTTP/1.1 client per chat. pytchat's default is one HTTP/2 client
+        # shared by every chat in the process, and it gives up on any ReadError.
+        client = httpx.Client(http2=False, timeout=15, headers={"User-Agent": USER_AGENT})
+        seen = deque(maxlen=500)  # message IDs; a reconnect replays the last few seconds
+        fails = 0
+        try:
+            while not stop.is_set():
+                chat = None
+                try:
+                    # interruptable=False: pytchat otherwise installs a SIGINT
+                    # handler, which raises outside the main thread.
+                    chat = pytchat.create(video_id=stream.video_id, interruptable=False, client=client)
+                    while chat.is_alive() and not stop.is_set():
+                        data = chat.get()
+                        if not chat.is_alive():
+                            break  # fetch failed; error is held for raise_for_status
+                        fails = 0
+                        announce("connected", f"chat connected ({stream.video_id})")
+                        for item in data.sync_items():
+                            if stop.is_set():
+                                break
+                            if item.id in seen:
+                                continue
+                            seen.append(item.id)
+                            parts = self._message_parts(item, client)
+                            self.chat_message.emit(stream.tag, stream.color, item.author.name, parts)
+                            text = "".join(p if isinstance(p, str) else p[1] for p in parts)
+                            log.write(f"{item.author.name}: {text}")
+                    chat.raise_for_status()
+                except Exception as exc:
+                    fails += 1
+                    if not stop.is_set():
+                        logger.warning(
+                            "[%s] chat dropped (%s: %s), reconnect try %d",
+                            stream.tag, type(exc).__name__, exc, fails,
+                        )
+                    if fails >= CHAT_FAILS_BEFORE_NOTICE:
+                        announce(
+                            "waiting",
+                            f"chat unavailable ({type(exc).__name__}), retrying every {CHAT_RETRY_SECONDS}s",
+                        )
+                finally:
+                    if chat is not None:
+                        chat.terminate()
+                quick = fails < CHAT_FAILS_BEFORE_NOTICE
+                stop.wait(CHAT_QUICK_RECONNECT_SECONDS if quick else CHAT_RETRY_SECONDS)
+        finally:
+            client.close()
+            log.close()
+
+    def _viewer_loop(self, stream, stop):
+        session = make_session()
+        failing = False  # only log the first of a run of failures
+        while not stop.is_set():
+            try:
+                response = session.get(
+                    "https://www.youtube.com/watch", params={"v": stream.video_id, "hl": "en"}, timeout=10
+                )
+                response.raise_for_status()
+                count = parse_viewer_count(response.text)
+                likes = parse_like_count(response.text)
+                if not stop.is_set():  # don't resurrect a live that just ended
+                    self.viewer_count.emit(stream.tag, count, likes)
+                if failing:
+                    logger.info("[%s] viewer count works again", stream.tag)
+                failing = False
+            except httpx.HTTPError as exc:
+                if not failing:  # keep last known count; try again next tick
+                    logger.warning("[%s] viewer count failed: %r", stream.tag, exc)
+                failing = True
+            stop.wait(VIEWER_POLL_SECONDS)
+
+
+# --------------------------------------------------------------------------- #
+# System log
+# --------------------------------------------------------------------------- #
+def setup_logging():
+    """Send app events, pytchat errors, Qt warnings and crashes to
+    logs/sys_logs/<log day>/<app start date_time>.log (one file per run)."""
+    now = datetime.now()
+    folder = log_day_dir(SYS_LOG_DIR, now)
+    folder.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(levelname)-8s [%(threadName)s] %(name)s: %(message)s")
+    log_file = folder / f"{now:%Y-%m-%d_%H-%M-%S}.log"
+    handlers = [logging.FileHandler(log_file, encoding="utf-8")]
+    if sys.stderr is not None:  # python.exe has a console; pythonw.exe does not
+        handlers.append(logging.StreamHandler())
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+    for noisy in ("httpx", "httpcore", "urllib3", "hpack"):  # one line per request otherwise
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    def on_crash(exc_type, exc, tb):
+        logger.critical("unhandled error", exc_info=(exc_type, exc, tb))
+
+    def on_thread_crash(args):
+        name = args.thread.name if args.thread else "?"
+        logger.critical("unhandled error in thread %s", name,
+                        exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    # A custom excepthook also stops PyQt from aborting the app on a slot error.
+    sys.excepthook = on_crash
+    threading.excepthook = on_thread_crash
+
+    qt_levels = {
+        QtMsgType.QtDebugMsg: logging.DEBUG, QtMsgType.QtInfoMsg: logging.INFO,
+        QtMsgType.QtWarningMsg: logging.WARNING, QtMsgType.QtCriticalMsg: logging.ERROR,
+        QtMsgType.QtFatalMsg: logging.CRITICAL,
+    }
+    qt_logger = logging.getLogger("qt")
+    qInstallMessageHandler(lambda kind, _context, text: qt_logger.log(qt_levels.get(kind, logging.INFO), text))
+
+
+# --------------------------------------------------------------------------- #
+# Overlay: one window, two pages (Settings <-> Chat)
+# --------------------------------------------------------------------------- #
+SETTINGS_PAGE, CHAT_PAGE = 0, 1
+
+SMALL_BUTTON_STYLE = (
+    "QPushButton { color: #e2e8f0; background: rgba(15, 23, 42, 0.85); border: 1px solid #475569;"
+    " border-radius: 4px; padding: 1px 8px; font-size: 11px; }"
+    "QPushButton:hover { color: #ffffff; border-color: #38bdf8; }"
+)
+
+
+class Overlay(QWidget):
+    toggle_requested = pyqtSignal()  # emitted from the keyboard hook thread
+    mode_changed = pyqtSignal(bool)  # is_interactive
+
+    def __init__(self, config, settings):
+        super().__init__()
+        self._settings = settings  # QSettings: window position/size only
+        self._config = dict(config)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowTitle("YT Multistream HUD")
+        self.setMinimumSize(280, 200)
+        if not self.restoreGeometry(settings.value("geometry", b"")):
+            self.resize(380, 520)
+
+        self.is_interactive = True
+        self._draggable = config["draggable"]
+        self._drag_buttons = []  # one per page, kept in sync
+        self._grips = []
+        self._opacity = config["opacity"]
+        self._font_size = config["font_size"]
+        self._drag_offset = None
+        self._hotkey = ""            # registered lock hotkey ("" = none)
+        self._hotkey_handle = None   # keyboard.add_hotkey() handle, for removal
+        self._engine = None
+        self._streams = None
+        self._counts = {}        # tag -> viewers; channel lives join on their first count
+        self._likes = {}         # tag -> likes (only streams whose likes are visible)
+        self._emoji_images = {}  # resource key -> QImage (re-added after Clear)
+
+        self.frame = QFrame(self)
+        self.frame.setObjectName("hud")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.frame)
+        frame_layout = QVBoxLayout(self.frame)
+        frame_layout.setContentsMargins(10, 8, 10, 6)
+        self.pages = QStackedWidget()
+        frame_layout.addWidget(self.pages)
+        self.pages.addWidget(self._build_settings_page())
+        self.pages.addWidget(self._build_chat_page())
+
+        self.toggle_requested.connect(self.toggle_mode)
+        self._update_viewers_label()
+
+    # ---- page builders ------------------------------------------------------
+    def _make_close_button(self):
+        button = QPushButton("✕")
+        button.setFixedSize(22, 22)
+        button.setToolTip("Quit")
+        button.setStyleSheet(
+            "QPushButton { color: #e2e8f0; background: transparent; border: none; padding: 0;"
+            " font-size: 13px; }"
+            "QPushButton:hover { color: #f43f5e; }"
+        )
+        button.clicked.connect(QApplication.quit)
+        add_text_halo(button)
+        return button
+
+    def _make_drag_button(self):
+        button = QPushButton()
+        button.setStyleSheet(SMALL_BUTTON_STYLE)
+        button.clicked.connect(lambda: self.set_draggable(not self._draggable))
+        self._drag_buttons.append(button)
+        self._update_drag_buttons()
+        return button
+
+    def _make_grip(self):
+        grip = QSizeGrip(self)
+        self._grips.append(grip)
+        return grip
+
+    def _build_settings_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        title = QLabel("⚙ Settings")
+        title.setObjectName("title")
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(self._make_drag_button())
+        header.addWidget(self._make_close_button())
+        layout.addLayout(header)
+
+        # The form scrolls when the window is small. Header and buttons stay
+        # pinned, so nothing is cut off. It also keeps word-wrapped text from
+        # tying the window's height to its width (which blocked shrinking).
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.settings_scroll.viewport().setAutoFillBackground(False)
+        body = QWidget()
+        form = QVBoxLayout(body)
+        form.setContentsMargins(0, 0, 4, 0)  # room for the scrollbar
+        form.setSpacing(6)
+
+        self._url_edits = {}
+        for tag, color, key, name in STREAM_INPUTS:
+            label = QLabel(f'<span style="color:{color}; font-weight:700;">[{tag}]</span> {name}')
+            edit = QLineEdit(self._config[key])
+            edit.setPlaceholderText("URL, video ID or @channel (blank to skip)")
+            edit.setMinimumWidth(120)
+            edit.returnPressed.connect(self._start)
+            form.addWidget(label)
+            form.addWidget(edit)
+            self._url_edits[key] = edit
+
+        self.opacity_slider = self._add_slider_row(
+            form, "Opacity", OPACITY_RANGE, round(self._opacity * 100), self._on_opacity_changed, "%"
+        )
+        self.font_slider = self._add_slider_row(
+            form, "Font size", FONT_SIZE_RANGE, self._font_size, self._on_font_size_changed, "px"
+        )
+
+        hotkey_row = QHBoxLayout()
+        hotkey_label = QLabel("Lock hotkey")
+        hotkey_label.setFixedWidth(72)
+        hotkey_label.setToolTip("Toggles Locked (click-through) / Edit mode, even while a game has focus")
+        self.hotkey_edit = QKeySequenceEdit(sequence_from_hotkey(self._config["hotkey"]))
+        self.hotkey_edit.setMaximumSequenceLength(1)  # one combo, e.g. Ctrl+Shift+O
+        self.hotkey_edit.setClearButtonEnabled(True)  # clear = no hotkey (tray still works)
+        self.hotkey_edit.setToolTip("Click, then press the new key combo")
+        self.hotkey_edit.editingFinished.connect(self._on_hotkey_edited)
+        self.hotkey_edit.keySequenceChanged.connect(
+            lambda seq: self._on_hotkey_edited() if seq.isEmpty() else None  # clear button
+        )
+        hotkey_row.addWidget(hotkey_label)
+        hotkey_row.addWidget(self.hotkey_edit)
+        form.addLayout(hotkey_row)
+
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        form.addWidget(self.status_label)
+        form.addStretch()
+
+        self.settings_scroll.setWidget(body)
+        body.setAutoFillBackground(False)  # setWidget() turns it on; keep the HUD opacity
+        layout.addWidget(self.settings_scroll, 1)
+
+        buttons = QHBoxLayout()
+        save_button = QPushButton("Save config")
+        save_button.setToolTip(f"Save to {CONFIG_PATH.name}")
+        save_button.clicked.connect(self._save_only)
+        start_button = QPushButton("Start ▶")
+        start_button.setObjectName("primary")
+        start_button.setToolTip(f"Go to chat with these settings (does not save {CONFIG_PATH.name})")
+        start_button.clicked.connect(self._start)
+        buttons.addWidget(save_button)
+        buttons.addStretch()
+        buttons.addWidget(start_button)
+        buttons.addWidget(self._make_grip(), 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(buttons)
+        return page
+
+    def _add_slider_row(self, layout, text, value_range, value, on_change, unit):
+        row = QHBoxLayout()
+        label = QLabel(text)
+        label.setFixedWidth(72)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(*value_range)
+        slider.setValue(value)
+        value_label = QLabel(f"{value}{unit}")
+        value_label.setFixedWidth(40)
+        slider.valueChanged.connect(lambda v: value_label.setText(f"{v}{unit}"))
+        slider.valueChanged.connect(on_change)
+        row.addWidget(label)
+        row.addWidget(slider)
+        row.addWidget(value_label)
+        layout.addLayout(row)
+        return slider
+
+    def _build_chat_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self.viewers_label = QLabel()
+        self.viewers_label.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {TEXT_COLOR};")
+        # Long breakdowns get clipped instead of forcing the window wider.
+        self.viewers_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.viewers_label)
+
+        self.back_button = QPushButton("◀ Back")
+        self.back_button.setToolTip("Settings: change stream URL, opacity, font size")
+        self.back_button.setStyleSheet(SMALL_BUTTON_STYLE)
+        self.back_button.clicked.connect(self.show_settings)
+        self.clear_button = QPushButton("Clear")
+        self.clear_button.setToolTip("Clear chat in this window only")
+        self.clear_button.setStyleSheet(SMALL_BUTTON_STYLE)
+        self.clear_button.clicked.connect(self.clear_chat)
+        self.close_button = self._make_close_button()
+        self.chat_drag_button = self._make_drag_button()
+        # Button row under the stats; hidden as a whole when locked (no empty gap).
+        self.chat_buttons = QWidget()
+        buttons = QHBoxLayout(self.chat_buttons)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setSpacing(4)
+        buttons.addWidget(self.chat_drag_button)
+        buttons.addWidget(self.back_button)
+        buttons.addWidget(self.clear_button)
+        buttons.addStretch()
+        buttons.addWidget(self.close_button)  # kept apart so Quit isn't hit by mistake
+        layout.addWidget(self.chat_buttons)
+
+        self.chat = QTextBrowser()
+        self.chat.setOpenLinks(False)
+        self.chat.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chat.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.chat.viewport().setAutoFillBackground(False)
+        self.chat.viewport().installEventFilter(self)  # drag from the chat area too
+        layout.addWidget(self.chat, 1)
+        for widget in (self.viewers_label, self.chat):
+            add_text_halo(widget)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        footer.addWidget(self._make_grip(), 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(footer)
+        return page
+
+    # ---- navigation ---------------------------------------------------------
+    def show_settings(self):
+        if not self.is_interactive:
+            self.set_interactive(True)  # inputs need clicks and typing
+        self.status_label.clear()
+        self.pages.setCurrentIndex(SETTINGS_PAGE)
+        self._apply_style()
+
+    def show_chat(self):
+        self.pages.setCurrentIndex(CHAT_PAGE)
+        self._apply_style()
+        self._scroll_to_bottom()
+
+    def _form_config(self):
+        config = {key: edit.text().strip() for key, edit in self._url_edits.items()}
+        config["opacity"] = self.opacity_slider.value() / 100
+        config["font_size"] = self.font_slider.value()
+        config["draggable"] = self._draggable
+        config["hotkey"] = hotkey_from_sequence(self.hotkey_edit.keySequence())
+        return config
+
+    def _checked_form(self):
+        """Form values + parsed streams, or None (with an error shown) if a URL is bad."""
+        config = self._form_config()
+        streams, error = parse_streams(config)
+        if error:
+            self._set_status(error, ok=False)
+            return None
+        return config, streams
+
+    def _save_only(self):
+        """Save config button: write the form to config.json; doesn't touch the chat."""
+        checked = self._checked_form()
+        if not checked:
+            return
+        config, _ = checked
+        try:
+            save_config(config)
+        except OSError as exc:
+            logger.error("could not save %s: %s", CONFIG_PATH.name, exc)
+            self._set_status(f"Could not save {CONFIG_PATH.name}: {exc}", ok=False)
+            return
+        self._config = config
+        self._set_status(f"Saved to {CONFIG_PATH.name}", ok=True)
+
+    def _start(self):
+        """Start button: go to chat with the form's streams; config.json is not changed."""
+        checked = self._checked_form()
+        if not checked:
+            return
+        _, streams = checked
+        if not streams:
+            self._set_status("Enter at least one stream URL or @channel to start.", ok=False)
+            return
+        if streams != self._streams:
+            self.start_streams(streams)
+        self.show_chat()
+
+    def _set_status(self, text, ok):
+        self.status_label.setStyleSheet(f"color: {'#4ade80' if ok else '#f87171'}; font-size: 11px;")
+        self.status_label.setText(text)
+        # After the layout has placed the new text, scroll so the message shows.
+        QTimer.singleShot(0, lambda: self.settings_scroll.ensureWidgetVisible(self.status_label))
+
+    # ---- engine -------------------------------------------------------------
+    def start_streams(self, streams):
+        """(Re)start reading chat for these streams; old streams stop."""
+        logger.info("starting streams: %s", [(s.tag, s.video_id or s.channel_url) for s in streams])
+        if self._engine is not None:
+            self._engine.stop()
+            self.add_system("•", SYSTEM_COLOR, "switched streams")
+        self._streams = streams
+        self._counts = {s.tag: 0 for s in streams if s.video_id}
+        self._likes = {}
+        self._update_viewers_label()
+        engine = DataEngine(streams)
+        self._engine = engine  # set before connecting: slots drop signals from old engines
+        engine.chat_message.connect(self._on_chat_message)
+        engine.emoji_image.connect(self.add_emoji_image)  # keys are unique, so old engines' are harmless
+        engine.system_message.connect(self._on_system_message)
+        engine.viewer_count.connect(self._on_viewer_count)
+        engine.stream_removed.connect(self._on_stream_removed)
+        engine.start()
+
+    def shutdown(self):
+        logger.info("quitting")
+        if self._engine is not None:
+            self._engine.stop()
+        self.save_geometry()
+
+    def _from_current_engine(self):
+        # Signals are queued; an old engine may still deliver a few after a switch.
+        return self.sender() is self._engine
+
+    def _on_chat_message(self, tag, color, author, parts):
+        if self._from_current_engine():
+            self.add_message(tag, color, author, parts)
+
+    def _on_system_message(self, tag, color, text):
+        if self._from_current_engine():
+            self.add_system(tag, color, text)
+
+    def _on_viewer_count(self, tag, count, likes):
+        if self._from_current_engine():
+            self._counts[tag] = count
+            if likes >= 0:
+                self._likes[tag] = likes
+            self._update_viewers_label()
+
+    def _on_stream_removed(self, tag):
+        if self._from_current_engine():
+            self._counts.pop(tag, None)
+            self._likes.pop(tag, None)
+            self._update_viewers_label()
+
+    # ---- mode handling ------------------------------------------------------
+    def set_draggable(self, draggable):
+        """Edit sub-mode: Draggable (move + resize) or Fixed (clicks only). Saved to config."""
+        self._draggable = draggable
+        self._drag_offset = None
+        self._update_drag_buttons()
+        self._update_mode_widgets()
+        self._config["draggable"] = draggable
+        try:
+            save_config(self._config)
+        except OSError as exc:
+            logger.error("could not save drag mode: %s", exc)
+
+    def _update_drag_buttons(self):
+        for button in self._drag_buttons:
+            button.setText("✥ Drag: On" if self._draggable else "📌 Drag: Off")
+            button.setToolTip(
+                "Draggable: window can be moved and resized. Click to fix it in place."
+                if self._draggable else "Fixed: window can't be moved or resized. Click to allow dragging."
+            )
+
+    def set_hotkey(self, hotkey):
+        """Register `hotkey` (keyboard-library text) as the lock toggle; '' removes it.
+        Returns an error message, or None. On error the old hotkey stays active."""
+        if keyboard is None:
+            return "'keyboard' module not installed; hotkey disabled (use the tray icon)"
+        handle = None
+        if hotkey:
+            try:
+                # Callback runs on keyboard's hook thread; the signal hops to the GUI thread.
+                handle = keyboard.add_hotkey(hotkey, self.toggle_requested.emit)
+            except Exception as exc:  # unknown key name, missing privileges, ...
+                return f'Can\'t use "{hotkey}" as hotkey: {exc}'
+        if self._hotkey_handle is not None:
+            keyboard.remove_hotkey(self._hotkey_handle)
+        self._hotkey, self._hotkey_handle = hotkey, handle
+        logger.info("lock hotkey: %s", hotkey or "none")
+        return None
+
+    def _on_hotkey_edited(self):
+        hotkey = hotkey_from_sequence(self.hotkey_edit.keySequence())
+        if hotkey == self._hotkey:
+            return
+        error = self.set_hotkey(hotkey)
+        if error:
+            logger.warning(error)
+            self.hotkey_edit.setKeySequence(sequence_from_hotkey(self._hotkey))
+            self._set_status(error, ok=False)
+        else:
+            shown = self.hotkey_edit.keySequence().toString() or "none (use the tray icon)"
+            self._set_status(f"Lock hotkey: {shown}. Press Save config to keep it.", ok=True)
+
+    def toggle_mode(self):
+        if self.pages.currentIndex() == SETTINGS_PAGE:
+            return  # locking only makes sense on the chat page
+        self.set_interactive(not self.is_interactive)
+
+    def set_interactive(self, interactive):
+        self.is_interactive = interactive
+        self._set_click_through(not interactive)
+        logger.info("mode: %s", "edit" if interactive else "locked (click-through)")
+
+        self.chat_buttons.setVisible(interactive)
+        self.chat.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if interactive else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._update_mode_widgets()
+        if not interactive:
+            self._scroll_to_bottom()
+            self.save_geometry()  # locking means "done arranging"
+        self._apply_style()
+        self.mode_changed.emit(interactive)
+
+    def _update_mode_widgets(self):
+        for grip in self._grips:
+            grip.setVisible(self.is_interactive and self._draggable)
+
+    def save_geometry(self):
+        self._settings.setValue("geometry", self.saveGeometry())
+        self._settings.sync()
+
+    def _set_click_through(self, enabled):
+        if sys.platform != "win32":
+            return
+        user32 = ctypes.windll.user32
+        hwnd = int(self.winId())
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if enabled:
+            style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+        else:
+            style &= ~WS_EX_TRANSPARENT  # keep WS_EX_LAYERED: Qt needs it for translucency
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+
+    def _apply_style(self):
+        border = EDIT_BORDER_COLOR if self.is_interactive else "transparent"
+        self.frame.setStyleSheet(f"""
+            QFrame#hud {{
+                background-color: rgba(15, 23, 42, {self._opacity:.2f});
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            QTextBrowser {{
+                background: transparent; border: none; color: {TEXT_COLOR}; font-size: {self._font_size}px;
+            }}
+            QScrollBar:vertical {{ background: transparent; width: 6px; }}
+            QScrollBar::handle:vertical {{ background: #475569; border-radius: 3px; min-height: 20px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QLabel {{ color: #e2e8f0; font-size: 12px; }}
+            QLabel#title {{ color: #f8fafc; font-size: 15px; font-weight: 700; }}
+            QLineEdit {{
+                background-color: #1e293b; color: #f8fafc; border: 1px solid #334155;
+                border-radius: 5px; padding: 5px 7px; font-size: 12px;
+            }}
+            QLineEdit:focus {{ border: 1px solid #38bdf8; }}
+            QPushButton {{
+                background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+                border-radius: 5px; padding: 6px 12px; font-size: 12px;
+            }}
+            QPushButton:hover {{ background-color: #334155; }}
+            QPushButton#primary {{ background-color: #0284c7; border: none; color: white; font-weight: 600; }}
+            QPushButton#primary:hover {{ background-color: #0369a1; }}
+        """)
+
+    def _on_opacity_changed(self, value):
+        self._opacity = value / 100
+        self._apply_style()
+
+    def _on_font_size_changed(self, value):
+        self._font_size = value
+        self._apply_style()
+
+    # ---- chat display -------------------------------------------------------
+    def add_emoji_image(self, key, data):
+        image = QImage.fromData(data)
+        if not image.isNull():
+            self._emoji_images[key] = image
+            self._add_emoji_resource(key, image)
+
+    def _add_emoji_resource(self, key, image):
+        self.chat.document().addResource(QTextDocument.ResourceType.ImageResource, QUrl(key), image)
+
+    def add_message(self, tag, color, author, parts):
+        size = round(self._font_size * 1.3)
+        body = []
+        for part in parts:
+            if isinstance(part, str):
+                body.append(html.escape(part))
+            elif part[0] in self._emoji_images:
+                key, alt = part
+                body.append(f'<img src="{key}" width="{size}" height="{size}" alt="{html.escape(alt)}">')
+            else:
+                body.append(html.escape(part[1]))  # emote image never arrived
+        self._append(
+            f'<span style="color:{color}; font-weight:700;">[{tag}]</span> '
+            f'<span style="color:{AUTHOR_COLOR}; font-weight:600;">{html.escape(author)}:</span> '
+            f'<span style="color:{TEXT_COLOR};">{"".join(body)}</span>'
+        )
+
+    def add_system(self, tag, color, text):
+        self._append(
+            f'<span style="color:{color}; font-weight:700;">[{tag}]</span> '
+            f'<span style="color:{SYSTEM_COLOR}; font-style:italic;">{html.escape(text)}</span>'
+        )
+
+    def clear_chat(self):
+        """Wipe chat in this window only; nothing is sent to YouTube."""
+        self.chat.clear()
+        for key, image in self._emoji_images.items():  # clear() drops resources too
+            self._add_emoji_resource(key, image)
+
+    def _update_viewers_label(self):
+        breakdown = " | ".join(f"{tag}: {n:,}" for tag, n in self._counts.items())
+        text = f"👀 {sum(self._counts.values()):,}"
+        if breakdown:
+            text += f" ({breakdown})"
+        if self._likes:
+            text += f"   👍 {sum(self._likes.values()):,}"
+        self.viewers_label.setText(text)
+        lines = [f"{tag}: {n:,} watching, " + (f"{self._likes[tag]:,} likes" if tag in self._likes else "likes hidden")
+                 for tag, n in self._counts.items()]
+        self.viewers_label.setToolTip("\n".join(lines))
+
+    def _append(self, fragment):
+        bar = self.chat.verticalScrollBar()
+        # In edit mode, don't yank the view down while the user reads history.
+        follow = not self.is_interactive or bar.value() >= bar.maximum() - 4
+        self.chat.append(fragment)
+        doc = self.chat.document()
+        while doc.blockCount() > MAX_CHAT_MESSAGES:
+            cursor = QTextCursor(doc.firstBlock())
+            cursor.movePosition(QTextCursor.MoveOperation.NextBlock, QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+        if follow:
+            self._scroll_to_bottom()
+
+    def _scroll_to_bottom(self):
+        bar = self.chat.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    # ---- frameless dragging -------------------------------------------------
+    def mousePressEvent(self, event):
+        if self.is_interactive and self._draggable and event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            # Wayland ignores move(), so let the compositor drag the window.
+            # Windows keeps the plain move() path below (no Aero Snap surprises).
+            if sys.platform != "win32" and self.windowHandle().startSystemMove():
+                return
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+
+    def eventFilter(self, obj, event):
+        handlers = {
+            QEvent.Type.MouseButtonPress: self.mousePressEvent,
+            QEvent.Type.MouseMove: self.mouseMoveEvent,
+            QEvent.Type.MouseButtonRelease: self.mouseReleaseEvent,
+        }
+        if obj is self.chat.viewport() and event.type() in handlers:
+            handlers[event.type()](event)
+            return True
+        return super().eventFilter(obj, event)
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def make_tray(app, overlay):
+    """Tray icon with Lock/Edit toggle, Settings, Clear and Quit; None if no tray."""
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        logger.warning("no system tray available; use the lock hotkey and the ✕ button instead")
+        return None
+
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(HORIZONTAL_COLOR))
+    painter.drawEllipse(2, 2, 28, 28)
+    painter.setBrush(QColor(VERTICAL_COLOR))
+    painter.drawEllipse(11, 11, 10, 10)
+    painter.end()
+
+    tray = QSystemTrayIcon(QIcon(pixmap), app)
+    tray.setToolTip("YT Multistream HUD")
+    menu = QMenu()
+    toggle_action = QAction(menu)
+    toggle_action.triggered.connect(overlay.toggle_mode)
+    settings_action = QAction("Settings", menu)
+    settings_action.triggered.connect(overlay.show_settings)
+    clear_action = QAction("Clear chat", menu)
+    clear_action.triggered.connect(overlay.clear_chat)
+    quit_action = QAction("Quit", menu)
+    quit_action.triggered.connect(app.quit)
+    menu.addAction(toggle_action)
+    menu.addAction(settings_action)
+    menu.addAction(clear_action)
+    menu.addSeparator()
+    menu.addAction(quit_action)
+    tray.setContextMenu(menu)
+
+    def on_mode_changed(interactive):
+        toggle_action.setText("Lock (click-through)" if interactive else "Unlock (Edit mode)")
+
+    overlay.mode_changed.connect(on_mode_changed)
+    on_mode_changed(overlay.is_interactive)
+    tray.show()
+    return tray
+
+
+def main():
+    setup_logging()
+    logger.info("HUD starting (Python %s, folder %s, admin=%s)", sys.version.split()[0], APP_DIR, is_admin())
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)  # Tool windows don't count as "last window"
+    config = load_config()
+
+    overlay = Overlay(config, QSettings("YTMultistreamHUD", "HUD"))
+    tray = make_tray(app, overlay)  # keep a reference so it isn't garbage-collected
+    overlay.show()
+    overlay.set_interactive(True)  # start in edit mode so it can be positioned
+
+    # Saved streams go straight to chat; otherwise (or if config is bad) open Settings.
+    streams, error = parse_streams(config)
+    if streams:
+        overlay.start_streams(streams)
+        overlay.show_chat()
+    else:
+        overlay.show_settings()
+        if error:
+            logger.error("%s: %s", CONFIG_PATH.name, error)
+            overlay._set_status(f"{CONFIG_PATH.name}: {error}", ok=False)
+
+    error = overlay.set_hotkey(config["hotkey"])
+    if error:
+        logger.warning(error)
+    app.aboutToQuit.connect(overlay.shutdown)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
