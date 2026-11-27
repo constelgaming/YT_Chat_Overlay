@@ -1,5 +1,5 @@
 @echo off
-:: Double-click to start the YT Multistream HUD as admin, with no console window.
+:: Double-click to start the Multistream HUD as admin, with no console window.
 :: pythonw.exe runs Python without a console; errors go to logs\sys_logs\.
 cd /d "%~dp0"
 
@@ -10,4 +10,4 @@ if not exist ".venv\Scripts\pythonw.exe" (
 )
 
 :: Ask Windows for admin (UAC) and start pythonw hidden; this window closes at once.
-powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath '%~dp0.venv\Scripts\pythonw.exe' -ArgumentList '\"%~dp0yt_multistream_hud.py\"' -WorkingDirectory '%~dp0' -Verb RunAs"
+powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath '%~dp0.venv\Scripts\pythonw.exe' -ArgumentList '\"%~dp0multistream_hud.py\"' -WorkingDirectory '%~dp0' -Verb RunAs"

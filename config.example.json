@@ -1,8 +1,18 @@
 {
   "horizontal": "",
   "vertical": "",
+  "twitch": "",
+  "kick": "",
   "opacity": 0.55,
   "font_size": 13,
   "draggable": true,
-  "hotkey": "ctrl+shift+o"
+  "hotkey": "ctrl+shift+o",
+  "twitch_api": {
+    "client_id": "",
+    "client_secret": ""
+  },
+  "kick_api": {
+    "client_id": "",
+    "client_secret": ""
+  }
 }

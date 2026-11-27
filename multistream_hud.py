@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-yt_multistream_hud.py
+multistream_hud.py
 
 Transparent, always-on-top gaming HUD that merges live chat and concurrent
 viewer counts from a Horizontal and a Vertical (Shorts) YouTube live stream.
 Given a channel instead, it follows every stream that channel has live at once
-(tagged L1, L2, L3, ...).
+(tagged L1, L2, L3, ...). A Twitch channel (T) and a Kick channel (K) can be added too.
 
 Quota-free:
-  * Chat    -> pytchat (YouTube InnerTube live-chat feed)
-  * Viewers -> scraped from the public watch page every 15 s
+  * Chat    -> pytchat (YouTube InnerTube live-chat feed); Twitch: anonymous IRC
+  * Viewers -> scraped from the public watch page every 15 s; Twitch: Helix API,
+               only if config.json has "twitch_api" keys
+  * Kick    -> chat over kick.com's own (unofficial) realtime socket, as a guest;
+               viewers from the official Kick API, only with "kick_api" keys
 
 One window, two pages: Settings (stream URLs, opacity, font) and Chat. The
 chat page's Back button opens Settings; "Start" goes back to chat without saving.
@@ -34,9 +37,14 @@ import itertools
 import json
 import logging
 import os
+import random
 import re
+import socket
+import ssl
 import sys
 import threading
+import time
+import uuid
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -44,6 +52,7 @@ from typing import NamedTuple
 
 import httpx
 import pytchat
+import websocket  # websocket-client, for Kick chat
 from PyQt6.QtCore import (
     QEvent, QObject, QSettings, Qt, QtMsgType, QTimer, QUrl, pyqtSignal, qInstallMessageHandler,
 )
@@ -101,6 +110,8 @@ pytchat.util.get_channelid = _get_channelid
 # --------------------------------------------------------------------------- #
 HORIZONTAL_COLOR = "#38bdf8"  # cyan
 VERTICAL_COLOR = "#f43f5e"    # rose
+TWITCH_COLOR = "#a970ff"      # Twitch purple
+KICK_COLOR = "#53fc18"        # Kick green
 EDIT_BORDER_COLOR = "#38bdf8"
 # Colors for channel lives L1, L2, ... (cycled if a channel has more).
 LIVE_COLORS = ("#facc15", "#4ade80", "#c084fc", "#fb923c", "#2dd4bf", "#f472b6")
@@ -123,6 +134,16 @@ CHAT_QUICK_RECONNECT_SECONDS = 1  # after a drop on a chat that was working
 CHAT_FAILS_BEFORE_NOTICE = 3      # silent reconnects before saying "unavailable"
 VIEWER_POLL_SECONDS = 15
 CHANNEL_POLL_SECONDS = 15
+# Twitch chat: anonymous read-only IRC (no account or keys needed).
+TWITCH_IRC = ("irc.chat.twitch.tv", 6697)
+TWITCH_SILENCE_SECONDS = 360  # Twitch PINGs every ~5 min; longer silence = dead link
+TWITCH_EMOTE_URL = "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/1.0"
+# Kick chat: the realtime (Centrifugo) socket kick.com uses, joined as a guest.
+# Unofficial: Kick may change it (it already moved off Pusher once).
+KICK_REALTIME_API = "https://web.kick.com/api/v1/realtime"
+KICK_SILENCE_SECONDS = 90     # server pings every 25 s
+KICK_TOKEN_REFRESH_MARGIN = 60  # renew the guest token this long before it expires
+KICK_EMOTE_URL = "https://files.kick.com/emotes/{}/fullsize"
 DEFAULT_OPACITY = 0.55
 DEFAULT_FONT_SIZE = 13
 FONT_SIZE_RANGE = (9, 24)
@@ -136,18 +157,28 @@ LOG_DAY_START_HOUR = 4  # a log day runs 04:00 -> 03:59, so a stream past midnig
 
 logger = logging.getLogger("hud")
 
-# (tag, color, config key, label) for the two stream inputs.
+# (tag, color, config key, label, placeholder) for the stream inputs.
+YOUTUBE_PLACEHOLDER = "URL, video ID or @channel (blank to skip)"
 STREAM_INPUTS = (
-    ("H", HORIZONTAL_COLOR, "horizontal", "Horizontal stream"),
-    ("V", VERTICAL_COLOR, "vertical", "Vertical / Shorts stream"),
+    ("H", HORIZONTAL_COLOR, "horizontal", "Horizontal stream", YOUTUBE_PLACEHOLDER),
+    ("V", VERTICAL_COLOR, "vertical", "Vertical / Shorts stream", YOUTUBE_PLACEHOLDER),
+    ("T", TWITCH_COLOR, "twitch", "Twitch channel", "channel name or twitch.tv link (blank to skip)"),
+    ("K", KICK_COLOR, "kick", "Kick channel", "channel name or kick.com link (blank to skip)"),
 )
+API_KEY_SETTINGS = ("twitch_api", "kick_api")  # config.json only; never logged
 DEFAULT_CONFIG = {
     "horizontal": "",
     "vertical": "",
+    "twitch": "",
+    "kick": "",
     "opacity": DEFAULT_OPACITY,
     "font_size": DEFAULT_FONT_SIZE,
     "draggable": True,
     "hotkey": DEFAULT_HOTKEY,
+    # Optional: a Twitch app's keys (dev.twitch.tv) turn on the Twitch viewer count.
+    "twitch_api": {"client_id": "", "client_secret": ""},
+    # Optional: a Kick app's keys (kick.com/settings/developer) turn on the Kick viewer count.
+    "kick_api": {"client_id": "", "client_secret": ""},
 }
 
 GWL_EXSTYLE = -20
@@ -164,6 +195,9 @@ _VIDEO_ID_IN_URL = re.compile(
     r"(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/)(" + _VIDEO_ID + r")(?![A-Za-z0-9_-])"
 )
 _HANDLE = re.compile(r"@[A-Za-z0-9._-]{3,30}")
+_TWITCH_LOGIN = re.compile(r"(?:https?://)?(?:www\.|m\.)?(?:twitch\.tv/)?@?([A-Za-z0-9_]{3,25})/?")
+_KICK_SLUG = re.compile(r"(?:https?://)?(?:www\.)?(?:kick\.com/)?@?([A-Za-z0-9_-]{3,25})/?")
+_KICK_EMOTE = re.compile(r"\[emote:(\d+):([^\]]*)\]")
 _CHANNEL_IN_URL = re.compile(r"youtube\.com/(@[A-Za-z0-9._-]{3,30}|channel/UC[A-Za-z0-9_-]{22}|c/[A-Za-z0-9._-]+)")
 # A channel's /live page is the watch page of its current (or next scheduled)
 # broadcast; when nothing is live the canonical link points at the channel.
@@ -191,6 +225,8 @@ class Stream(NamedTuple):
     color: str
     video_id: str | None     # fixed video, or None when following a channel
     channel_url: str | None  # e.g. https://www.youtube.com/@handle
+    twitch_login: str | None = None  # Twitch channel (lowercase login) instead of YouTube
+    kick_slug: str | None = None     # Kick channel (lowercase slug) instead of YouTube
 
 
 # --------------------------------------------------------------------------- #
@@ -212,6 +248,35 @@ def extract_channel_url(text):
         return f"https://www.youtube.com/{text}"
     match = _CHANNEL_IN_URL.search(text)
     return f"https://www.youtube.com/{match.group(1)}" if match else None
+
+
+def extract_twitch_login(text):
+    """Return the lowercase Twitch login from a name or twitch.tv link, else None."""
+    match = _TWITCH_LOGIN.fullmatch(text.strip())
+    return match.group(1).lower() if match else None
+
+
+def extract_kick_slug(text):
+    """Return the lowercase Kick channel slug from a name or kick.com link, else None."""
+    match = _KICK_SLUG.fullmatch(text.strip())
+    return match.group(1).lower() if match else None
+
+
+def parse_irc(line):
+    """Split a Twitch IRC line into (tags dict, prefix, command, params)."""
+    tags = {}
+    if line.startswith("@"):
+        raw_tags, line = line[1:].split(" ", 1)
+        tags = dict(tag.split("=", 1) if "=" in tag else (tag, "") for tag in raw_tags.split(";"))
+    prefix = ""
+    if line.startswith(":"):
+        prefix, line = line[1:].split(" ", 1)
+    if " :" in line:
+        head, trailing = line.split(" :", 1)
+        params = head.split() + [trailing]
+    else:
+        params = line.split()
+    return tags, prefix, (params[0] if params else ""), params[1:]
 
 
 def add_text_halo(widget):
@@ -323,9 +388,16 @@ def load_config():
     if isinstance(data, dict):
         if isinstance(data.get("draggable"), bool):
             config["draggable"] = data["draggable"]
-        for key in ("horizontal", "vertical"):
+        for _, _, key, _, _ in STREAM_INPUTS:
             if isinstance(data.get(key), str):
                 config[key] = data[key].strip()
+        for key in API_KEY_SETTINGS:
+            api = data.get(key)
+            if isinstance(api, dict):
+                config[key] = {
+                    field: api[field].strip() if isinstance(api.get(field), str) else ""
+                    for field in ("client_id", "client_secret")
+                }
         if isinstance(data.get("hotkey"), str):
             config["hotkey"] = data["hotkey"].strip().lower()  # "" = no hotkey
         try:
@@ -345,15 +417,28 @@ def save_config(config):
     with open(temp, "w", encoding="utf-8") as f:
         json.dump({key: config[key] for key in DEFAULT_CONFIG}, f, indent=2, ensure_ascii=False)
     os.replace(temp, CONFIG_PATH)
-    logger.info("saved %s: %s", CONFIG_PATH.name, {key: config[key] for key in DEFAULT_CONFIG})
+    logger.info("saved %s: %s", CONFIG_PATH.name,
+                {key: config[key] for key in DEFAULT_CONFIG if key not in API_KEY_SETTINGS})
 
 
 def parse_streams(config):
     """Return (streams, error) from the config's stream inputs; blank inputs are skipped."""
     streams = []
-    for tag, color, key, _ in STREAM_INPUTS:
+    for tag, color, key, _, _ in STREAM_INPUTS:
         raw = config.get(key, "").strip()
         if not raw:
+            continue
+        if key == "twitch":
+            login = extract_twitch_login(raw)
+            if login is None:
+                return None, f'[{tag}] "{raw}" is not a Twitch channel name or twitch.tv link.'
+            streams.append(Stream(tag, color, None, None, twitch_login=login))
+            continue
+        if key == "kick":
+            slug = extract_kick_slug(raw)
+            if slug is None:
+                return None, f'[{tag}] "{raw}" is not a Kick channel name or kick.com link.'
+            streams.append(Stream(tag, color, None, None, kick_slug=slug))
             continue
         video_id = extract_video_id(raw)
         channel_url = None if video_id else extract_channel_url(raw)
@@ -423,9 +508,11 @@ class DataEngine(QObject):
     viewer_count = pyqtSignal(str, int, int)        # tag, viewers, likes (-1 = unknown)
     stream_removed = pyqtSignal(str)                # tag of a channel live that ended
 
-    def __init__(self, streams):
+    def __init__(self, streams, twitch_api=None, kick_api=None):
         super().__init__()
         self._streams = streams
+        self._twitch_api = twitch_api or {}  # client_id / client_secret, for the viewer count
+        self._kick_api = kick_api or {}
         self._stop = threading.Event()
         self._lock = threading.Lock()
         # Lives found on channels: video ID -> (Stream, its own stop event).
@@ -436,7 +523,11 @@ class DataEngine(QObject):
 
     def start(self):
         for stream in self._streams:
-            if stream.video_id:
+            if stream.twitch_login:
+                self._watch_twitch(stream)
+            elif stream.kick_slug:
+                self._watch_kick(stream)
+            elif stream.video_id:
                 self._watch(stream, self._stop)
             else:
                 threading.Thread(
@@ -453,6 +544,26 @@ class DataEngine(QObject):
         name = f"{stream.tag}-{stream.video_id}"
         threading.Thread(target=self._chat_loop, args=(stream, stop), name=f"chat-{name}", daemon=True).start()
         threading.Thread(target=self._viewer_loop, args=(stream, stop), name=f"views-{name}", daemon=True).start()
+
+    def _watch_twitch(self, stream):
+        name = f"{stream.tag}-{stream.twitch_login}"
+        threading.Thread(target=self._twitch_chat_loop, args=(stream,), name=f"chat-{name}", daemon=True).start()
+        if self._twitch_api.get("client_id") and self._twitch_api.get("client_secret"):
+            threading.Thread(
+                target=self._twitch_viewer_loop, args=(stream,), name=f"views-{name}", daemon=True
+            ).start()
+        else:
+            logger.info("[%s] no twitch_api keys in %s: Twitch viewer count off", stream.tag, CONFIG_PATH.name)
+
+    def _watch_kick(self, stream):
+        name = f"{stream.tag}-{stream.kick_slug}"
+        threading.Thread(target=self._kick_chat_loop, args=(stream,), name=f"chat-{name}", daemon=True).start()
+        if self._kick_api.get("client_id") and self._kick_api.get("client_secret"):
+            threading.Thread(
+                target=self._kick_viewer_loop, args=(stream,), name=f"views-{name}", daemon=True
+            ).start()
+        else:
+            logger.info("[%s] no kick_api keys in %s: Kick viewer count off", stream.tag, CONFIG_PATH.name)
 
     def _next_live_stream(self, video_id):
         """Build a Stream with the lowest free L-number. Caller holds the lock."""
@@ -542,9 +653,9 @@ class DataEngine(QObject):
             self._emoji_keys[url] = key
         return key
 
-    def _chat_loop(self, stream, stop):
-        state = None  # "connected" | "waiting"; only announce transitions
-        log = ChatLog(stream.tag, stream.video_id)
+    def _announcer(self, stream, stop, log):
+        """Return announce(state, text): shows a chat status line only when the state changes."""
+        state = None  # "connected" | "waiting"
 
         def announce(new_state, text):
             nonlocal state
@@ -553,6 +664,12 @@ class DataEngine(QObject):
                 self.system_message.emit(stream.tag, stream.color, text)
                 log.write(f"* {text}")
                 logger.log(logging.INFO if new_state == "connected" else logging.ERROR, "[%s] %s", stream.tag, text)
+
+        return announce
+
+    def _chat_loop(self, stream, stop):
+        log = ChatLog(stream.tag, stream.video_id)
+        announce = self._announcer(stream, stop, log)
 
         # Own HTTP/1.1 client per chat. pytchat's default is one HTTP/2 client
         # shared by every chat in the process, and it gives up on any ReadError.
@@ -626,6 +743,300 @@ class DataEngine(QObject):
                 failing = True
             stop.wait(VIEWER_POLL_SECONDS)
 
+    # ---- Twitch ---------------------------------------------------------------
+    def _twitch_parts(self, text, emotes, client):
+        """Message text -> text / (key, alt) parts, using the IRC `emotes` tag
+        ("id:start-end,start-end/id:start-end"; positions count characters)."""
+        spans = []
+        for group in filter(None, emotes.split("/")):
+            emote_id, _, ranges = group.partition(":")
+            for span in ranges.split(","):
+                start, _, end = span.partition("-")
+                if start.isdigit() and end.isdigit():
+                    spans.append((int(start), int(end), emote_id))
+        parts = []
+        pos = 0
+        for start, end, emote_id in sorted(spans):
+            if start < pos:
+                continue
+            if start > pos:
+                parts.append(text[pos:start])
+            alt = text[start:end + 1]
+            key = self._emoji_key(TWITCH_EMOTE_URL.format(emote_id), client)
+            parts.append((key, alt) if key else alt)
+            pos = end + 1
+        if pos < len(text):
+            parts.append(text[pos:])
+        return parts
+
+    def _twitch_chat_loop(self, stream):
+        """Read a Twitch channel's chat over anonymous IRC; reconnect on any drop."""
+        stop = self._stop
+        login = stream.twitch_login
+        log = ChatLog(stream.tag, login)
+        announce = self._announcer(stream, stop, log)
+        client = httpx.Client(timeout=15, headers={"User-Agent": USER_AGENT})  # emote downloads
+        fails = 0
+        try:
+            while not stop.is_set():
+                sock = None
+                try:
+                    sock = socket.create_connection(TWITCH_IRC, timeout=10)
+                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=TWITCH_IRC[0])
+                    sock.settimeout(1)  # wake up every second to check `stop`
+                    nick = f"justinfan{random.randint(10000, 99999)}"  # Twitch's anonymous login
+                    sock.sendall(
+                        f"CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\n"
+                        f"NICK {nick}\r\nJOIN #{login}\r\n".encode()
+                    )
+                    buffer = b""
+                    last_data = time.monotonic()
+                    while not stop.is_set():
+                        try:
+                            data = sock.recv(65536)
+                        except TimeoutError:
+                            if time.monotonic() - last_data > TWITCH_SILENCE_SECONDS:
+                                raise ConnectionError("no data from Twitch") from None
+                            continue
+                        if not data:
+                            raise ConnectionError("Twitch closed the connection")
+                        last_data = time.monotonic()
+                        *lines, buffer = (buffer + data).split(b"\r\n")
+                        for line in lines:
+                            tags, prefix, command, params = parse_irc(line.decode("utf-8", "replace"))
+                            if command == "PING":
+                                sock.sendall(f"PONG :{params[-1] if params else 'tmi.twitch.tv'}\r\n".encode())
+                            elif command == "RECONNECT":
+                                raise ConnectionError("Twitch asked to reconnect")
+                            elif command == "ROOMSTATE":  # sent once the JOIN worked
+                                fails = 0
+                                announce("connected", f"chat connected (twitch.tv/{login})")
+                            elif command == "NOTICE" and params:
+                                self.system_message.emit(stream.tag, stream.color, params[-1])
+                                log.write(f"* {params[-1]}")
+                                logger.warning("[%s] Twitch notice: %s", stream.tag, params[-1])
+                            elif command == "PRIVMSG" and params:
+                                text = params[-1]
+                                if text.startswith("\x01ACTION ") and text.endswith("\x01"):  # /me
+                                    text = text[8:-1]
+                                author = tags.get("display-name") or prefix.split("!", 1)[0]
+                                parts = self._twitch_parts(text, tags.get("emotes", ""), client)
+                                self.chat_message.emit(stream.tag, stream.color, author, parts)
+                                log.write(f"{author}: {text}")
+                except (OSError, ValueError) as exc:  # ConnectionError and ssl errors are OSErrors
+                    fails += 1
+                    if not stop.is_set():
+                        logger.warning("[%s] Twitch chat dropped (%s: %s), reconnect try %d",
+                                       stream.tag, type(exc).__name__, exc, fails)
+                    if fails >= CHAT_FAILS_BEFORE_NOTICE:
+                        announce("waiting",
+                                 f"chat unavailable ({type(exc).__name__}), retrying every {CHAT_RETRY_SECONDS}s")
+                finally:
+                    if sock is not None:
+                        sock.close()
+                quick = fails < CHAT_FAILS_BEFORE_NOTICE
+                stop.wait(CHAT_QUICK_RECONNECT_SECONDS if quick else CHAT_RETRY_SECONDS)
+        finally:
+            client.close()
+            log.close()
+
+    def _twitch_viewer_loop(self, stream):
+        """Poll the Twitch API (app access token from twitch_api keys) for the viewer count."""
+        stop = self._stop
+        client_id = self._twitch_api["client_id"]
+        client = httpx.Client(timeout=10)
+        token = None
+        failing = False
+        try:
+            while not stop.is_set():
+                try:
+                    if token is None:
+                        response = client.post("https://id.twitch.tv/oauth2/token", data={
+                            "client_id": client_id,
+                            "client_secret": self._twitch_api["client_secret"],
+                            "grant_type": "client_credentials",
+                        })
+                        response.raise_for_status()
+                        token = response.json()["access_token"]
+                    response = client.get(
+                        "https://api.twitch.tv/helix/streams", params={"user_login": stream.twitch_login},
+                        headers={"Client-Id": client_id, "Authorization": f"Bearer {token}"},
+                    )
+                    if response.status_code == 401:
+                        token = None  # expired; get a new one next tick
+                    response.raise_for_status()
+                    live = response.json()["data"]
+                    if not stop.is_set():
+                        self.viewer_count.emit(stream.tag, live[0]["viewer_count"] if live else 0, -1)
+                    if failing:
+                        logger.info("[%s] Twitch viewer count works again", stream.tag)
+                    failing = False
+                except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
+                    if not failing:
+                        logger.warning("[%s] Twitch viewer count failed: %r", stream.tag, exc)
+                    failing = True
+                stop.wait(VIEWER_POLL_SECONDS)
+        finally:
+            client.close()
+
+    # ---- Kick -----------------------------------------------------------------
+    def _kick_parts(self, text, client):
+        """Kick message text ("hi [emote:37226:KEKW]") -> text / (key, alt) parts."""
+        parts = []
+        pos = 0
+        for match in _KICK_EMOTE.finditer(text):
+            if match.start() > pos:
+                parts.append(text[pos:match.start()])
+            key = self._emoji_key(KICK_EMOTE_URL.format(match.group(1)), client)
+            parts.append((key, match.group(2)) if key else match.group(2))
+            pos = match.end()
+        if pos < len(text):
+            parts.append(text[pos:])
+        return parts
+
+    def _kick_chat_loop(self, stream):
+        """Read a Kick channel's chat over kick.com's realtime socket as a guest; reconnect on any drop."""
+        stop = self._stop
+        slug = stream.kick_slug
+        log = ChatLog(stream.tag, slug)
+        announce = self._announcer(stream, stop, log)
+        client = httpx.Client(
+            timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+        )
+        channel_id = chatroom_id = None
+        fails = 0
+        try:
+            while not stop.is_set():
+                ws = None
+                try:
+                    if chatroom_id is None:
+                        response = client.get(f"https://kick.com/api/v2/channels/{slug}")
+                        if response.status_code == 404:
+                            raise LookupError(f"no Kick channel named '{slug}'")
+                        response.raise_for_status()
+                        info = response.json()
+                        channel_id, chatroom_id = info["id"], info["chatroom"]["id"]
+                    # Ask which socket to use, then get a guest token for it.
+                    client_id = str(uuid.uuid4())
+                    response = client.post(f"{KICK_REALTIME_API}/channels/{channel_id}/chat/connection", json={
+                        "client": {"id": client_id, "type": "web"},
+                        "capabilities": {"accepted_providers": [{"provider": "centrifugo"}]},
+                    })
+                    response.raise_for_status()
+                    url = next(c["credentials"]["url"] for c in response.json()["data"]["connections"]
+                               if c["provider"] == "centrifugo")
+
+                    def guest_token():
+                        reply = client.post(f"{KICK_REALTIME_API}/auth/connection", json={"client_id": client_id})
+                        reply.raise_for_status()
+                        return reply.json()["data"]["token"]
+
+                    ws = websocket.create_connection(
+                        url, timeout=10, header=[f"User-Agent: {USER_AGENT}"], origin="https://kick.com"
+                    )
+                    ws.settimeout(1)  # wake up every second to check `stop`
+                    ws.send(json.dumps({"id": 1, "connect": {"token": guest_token(), "name": "js"}}))
+                    ws.send(json.dumps({"id": 2, "subscribe": {"channel": f"chatrooms.{chatroom_id}.v2"}}))
+                    last_data = time.monotonic()
+                    refresh_at = None  # when to renew the guest token
+                    while not stop.is_set():
+                        now = time.monotonic()
+                        if refresh_at is not None and now >= refresh_at:
+                            refresh_at = None
+                            ws.send(json.dumps({"id": 3, "refresh": {"token": guest_token()}}))
+                        try:
+                            frame = ws.recv()
+                        except websocket.WebSocketTimeoutException:
+                            if now - last_data > KICK_SILENCE_SECONDS:
+                                raise ConnectionError("no data from Kick") from None
+                            continue
+                        if not frame:
+                            raise ConnectionError("Kick closed the connection")
+                        last_data = time.monotonic()
+                        for line in filter(None, frame.split("\n")):  # one frame may hold several replies
+                            if line.strip() == "{}":
+                                ws.send("{}")  # ping -> pong
+                                continue
+                            reply = json.loads(line)
+                            if "error" in reply:
+                                raise ConnectionError(f"Kick error: {reply['error']}")
+                            granted = reply.get("connect") or reply.get("refresh")
+                            if granted and granted.get("expires"):
+                                refresh_at = time.monotonic() + max(granted["ttl"] - KICK_TOKEN_REFRESH_MARGIN, 30)
+                            if reply.get("id") == 2:  # subscribed
+                                fails = 0
+                                announce("connected", f"chat connected (kick.com/{slug})")
+                            push = reply.get("push", {})
+                            if "disconnect" in push:
+                                raise ConnectionError(f"Kick disconnected: {push['disconnect']}")
+                            event = push.get("pub", {}).get("data", {})
+                            if event.get("event") != "App\\Events\\ChatMessageEvent":
+                                continue
+                            message = event["data"]
+                            if isinstance(message, str):
+                                message = json.loads(message)
+                            author = message["sender"]["username"]
+                            text = message.get("content", "")
+                            self.chat_message.emit(stream.tag, stream.color, author, self._kick_parts(text, client))
+                            plain = _KICK_EMOTE.sub(r"\2", text)  # "[emote:1:KEKW]" -> "KEKW"
+                            log.write(f"{author}: {plain}")
+                except (OSError, ValueError, KeyError, StopIteration, LookupError, TypeError,
+                        httpx.HTTPError, websocket.WebSocketException) as exc:
+                    fails += 1
+                    if not stop.is_set():
+                        logger.warning("[%s] Kick chat dropped (%s: %s), reconnect try %d",
+                                       stream.tag, type(exc).__name__, exc, fails)
+                    if fails >= CHAT_FAILS_BEFORE_NOTICE:
+                        reason = exc if isinstance(exc, LookupError) else type(exc).__name__
+                        announce("waiting", f"chat unavailable ({reason}), retrying every {CHAT_RETRY_SECONDS}s")
+                finally:
+                    if ws is not None:
+                        ws.close()
+                quick = fails < CHAT_FAILS_BEFORE_NOTICE
+                stop.wait(CHAT_QUICK_RECONNECT_SECONDS if quick else CHAT_RETRY_SECONDS)
+        finally:
+            client.close()
+            log.close()
+
+    def _kick_viewer_loop(self, stream):
+        """Poll the official Kick API (app token from kick_api keys) for the viewer count."""
+        stop = self._stop
+        client = httpx.Client(timeout=10)
+        token = None
+        failing = False
+        try:
+            while not stop.is_set():
+                try:
+                    if token is None:
+                        response = client.post("https://id.kick.com/oauth/token", data={
+                            "client_id": self._kick_api["client_id"],
+                            "client_secret": self._kick_api["client_secret"],
+                            "grant_type": "client_credentials",
+                        })
+                        response.raise_for_status()
+                        token = response.json()["access_token"]
+                    response = client.get(
+                        "https://api.kick.com/public/v1/channels", params={"slug": stream.kick_slug},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    if response.status_code == 401:
+                        token = None  # expired; get a new one next tick
+                    response.raise_for_status()
+                    channels = response.json()["data"]
+                    live = channels[0]["stream"] if channels else {}
+                    if not stop.is_set():
+                        self.viewer_count.emit(stream.tag, live.get("viewer_count", 0) if live.get("is_live") else 0, -1)
+                    if failing:
+                        logger.info("[%s] Kick viewer count works again", stream.tag)
+                    failing = False
+                except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+                    if not failing:
+                        logger.warning("[%s] Kick viewer count failed: %r", stream.tag, exc)
+                    failing = True
+                stop.wait(VIEWER_POLL_SECONDS)
+        finally:
+            client.close()
+
 
 # --------------------------------------------------------------------------- #
 # System log
@@ -696,7 +1107,7 @@ class Overlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setWindowTitle("YT Multistream HUD")
+        self.setWindowTitle("Multistream HUD")
         self.setMinimumSize(280, 200)
         if not self.restoreGeometry(settings.value("geometry", b"")):
             self.resize(380, 520)
@@ -788,10 +1199,10 @@ class Overlay(QWidget):
         form.setSpacing(6)
 
         self._url_edits = {}
-        for tag, color, key, name in STREAM_INPUTS:
+        for tag, color, key, name, placeholder in STREAM_INPUTS:
             label = QLabel(f'<span style="color:{color}; font-weight:700;">[{tag}]</span> {name}')
             edit = QLineEdit(self._config[key])
-            edit.setPlaceholderText("URL, video ID or @channel (blank to skip)")
+            edit.setPlaceholderText(placeholder)
             edit.setMinimumWidth(120)
             edit.returnPressed.connect(self._start)
             form.addWidget(label)
@@ -926,7 +1337,8 @@ class Overlay(QWidget):
         self._scroll_to_bottom()
 
     def _form_config(self):
-        config = {key: edit.text().strip() for key, edit in self._url_edits.items()}
+        config = dict(self._config)  # keeps settings that have no field here (API keys)
+        config.update({key: edit.text().strip() for key, edit in self._url_edits.items()})
         config["opacity"] = self.opacity_slider.value() / 100
         config["font_size"] = self.font_slider.value()
         config["draggable"] = self._draggable
@@ -964,7 +1376,7 @@ class Overlay(QWidget):
             return
         _, streams = checked
         if not streams:
-            self._set_status("Enter at least one stream URL or @channel to start.", ok=False)
+            self._set_status("Enter at least one stream (YouTube, Twitch or Kick) to start.", ok=False)
             return
         if streams != self._streams:
             self.start_streams(streams)
@@ -979,7 +1391,8 @@ class Overlay(QWidget):
     # ---- engine -------------------------------------------------------------
     def start_streams(self, streams):
         """(Re)start reading chat for these streams; old streams stop."""
-        logger.info("starting streams: %s", [(s.tag, s.video_id or s.channel_url) for s in streams])
+        logger.info("starting streams: %s",
+                    [(s.tag, s.twitch_login or s.kick_slug or s.video_id or s.channel_url) for s in streams])
         if self._engine is not None:
             self._engine.stop()
             self.add_system("•", SYSTEM_COLOR, "switched streams")
@@ -987,7 +1400,7 @@ class Overlay(QWidget):
         self._counts = {s.tag: 0 for s in streams if s.video_id}
         self._likes = {}
         self._update_viewers_label()
-        engine = DataEngine(streams)
+        engine = DataEngine(streams, self._config["twitch_api"], self._config["kick_api"])
         self._engine = engine  # set before connecting: slots drop signals from old engines
         engine.chat_message.connect(self._on_chat_message)
         engine.emoji_image.connect(self.add_emoji_image)  # keys are unique, so old engines' are harmless
@@ -1284,7 +1697,7 @@ def make_tray(app, overlay):
     painter.end()
 
     tray = QSystemTrayIcon(QIcon(pixmap), app)
-    tray.setToolTip("YT Multistream HUD")
+    tray.setToolTip("Multistream HUD")
     menu = QMenu()
     toggle_action = QAction(menu)
     toggle_action.triggered.connect(overlay.toggle_mode)
@@ -1317,7 +1730,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)  # Tool windows don't count as "last window"
     config = load_config()
 
-    overlay = Overlay(config, QSettings("YTMultistreamHUD", "HUD"))
+    overlay = Overlay(config, QSettings("YTMultistreamHUD", "HUD"))  # old registry name kept: saved window spot
     tray = make_tray(app, overlay)  # keep a reference so it isn't garbage-collected
     overlay.show()
     overlay.set_interactive(True)  # start in edit mode so it can be positioned
