@@ -6,9 +6,15 @@ small panel that sits over your game:
 
 - **[H]** a horizontal YouTube stream and **[V]** a vertical (Shorts) stream, or
   a YouTube **channel** (`@handle`), which follows every stream that channel
-  has live at once, tagged **L1, L2, L3…**
+  has live at once
 - **[T]** a **Twitch** channel's chat
 - **[K]** a **Kick** channel's chat
+
+Chat lines and the header tag each stream by site and shape: **YH1, YH2…**
+YouTube horizontal, **YV1, YV2…** YouTube vertical, **KH / KV** Kick,
+**TH / TV** Twitch. A stream is **vertical** when its title has *Shorts*,
+*Reel(s)* or *Vertical*; anything else is horizontal. Twitch and Kick titles
+need the app keys below, so without them they show as **H**.
 
 No login is needed for any chat. YouTube needs no API key. Only the Twitch and
 Kick **viewer counts** need your own (free) app keys; see

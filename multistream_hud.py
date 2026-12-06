@@ -5,7 +5,7 @@ multistream_hud.py
 Transparent, always-on-top gaming HUD that merges live chat and concurrent
 viewer counts from a Horizontal and a Vertical (Shorts) YouTube live stream.
 Given a channel instead, it follows every stream that channel has live at once
-(tagged L1, L2, L3, ...). A Twitch channel (T) and a Kick channel (K) can be added too.
+(tagged Y1, Y2, Y3, ...). A Twitch channel (T) and a Kick channel (K) can be added too.
 
 Quota-free:
   * Chat    -> pytchat (YouTube InnerTube live-chat feed); Twitch: anonymous IRC
@@ -113,7 +113,7 @@ VERTICAL_COLOR = "#f43f5e"    # rose
 TWITCH_COLOR = "#a970ff"      # Twitch purple
 KICK_COLOR = "#53fc18"        # Kick green
 EDIT_BORDER_COLOR = "#38bdf8"
-# Colors for channel lives L1, L2, ... (cycled if a channel has more).
+# Colors for channel lives (cycled if a channel has more).
 LIVE_COLORS = ("#facc15", "#4ade80", "#c084fc", "#fb923c", "#2dd4bf", "#f472b6")
 TEXT_COLOR = "#ffffff"
 AUTHOR_COLOR = "#e2e8f0"
@@ -213,6 +213,9 @@ _CONCURRENT = re.compile(r'"concurrentViewers"\s*:\s*"?(\d+)')
 # originalViewCount is the concurrent count only while the video is live;
 # on a VOD it is the lifetime view count, so it is gated on isLiveNow.
 _ORIGINAL_VIEWS = re.compile(r'"originalViewCount"\s*:\s*"(\d+)"')
+_PAGE_TITLE = re.compile(r'<meta name="title" content="([^"]*)"')
+# A stream whose title has one of these words is a vertical (phone) stream; otherwise horizontal.
+_VERTICAL_TITLE = re.compile(r"\b(?:shorts|reels?|vertical)\b", re.IGNORECASE)
 _LIKE_COUNT = re.compile(r'"likeCount"\s*:\s*"?(\d+)')
 _LIKE_COUNT_TEXT = re.compile(r'like this video along with ([\d,]+) other people')
 
@@ -447,6 +450,8 @@ def parse_streams(config):
                 f'[{tag}] "{raw}" is not a YouTube URL, video ID or @channel. '
                 "Stream keys can't read chat; copy the live video's URL instead."
             )
+        if video_id:  # a fixed video is a YouTube stream: Y1, Y2... (channel inputs keep H / V)
+            tag = f"Y{sum(1 for s in streams if s.video_id) + 1}"
         streams.append(Stream(tag, color, video_id, channel_url))
     return streams, None
 
@@ -507,6 +512,7 @@ class DataEngine(QObject):
     system_message = pyqtSignal(str, str, str)      # tag, color, text
     viewer_count = pyqtSignal(str, int, int)        # tag, viewers, likes (-1 = unknown)
     stream_removed = pyqtSignal(str)                # tag of a channel live that ended
+    stream_title = pyqtSignal(str, str)             # tag, current stream title
 
     def __init__(self, streams, twitch_api=None, kick_api=None):
         super().__init__()
@@ -566,12 +572,12 @@ class DataEngine(QObject):
             logger.info("[%s] no kick_api keys in %s: Kick viewer count off", stream.tag, CONFIG_PATH.name)
 
     def _next_live_stream(self, video_id):
-        """Build a Stream with the lowest free L-number. Caller holds the lock."""
-        used = {s.tag for s, _ in self._channel_lives.values()}
+        """Build a Stream with the lowest free Y-number (fixed videos hold the first ones). Caller holds the lock."""
+        used = {s.tag for s, _ in self._channel_lives.values()} | {s.tag for s in self._streams if s.video_id}
         n = 1
-        while f"L{n}" in used:
+        while f"Y{n}" in used:
             n += 1
-        return Stream(f"L{n}", LIVE_COLORS[(n - 1) % len(LIVE_COLORS)], video_id, None)
+        return Stream(f"Y{n}", LIVE_COLORS[(n - 1) % len(LIVE_COLORS)], video_id, None)
 
     def _channel_loop(self, channel):
         """Poll a channel and keep one chat/viewer watcher per ongoing live."""
@@ -732,6 +738,9 @@ class DataEngine(QObject):
                 response.raise_for_status()
                 count = parse_viewer_count(response.text)
                 likes = parse_like_count(response.text)
+                title = _PAGE_TITLE.search(response.text)
+                if title and not stop.is_set():
+                    self.stream_title.emit(stream.tag, html.unescape(title.group(1)))
                 if not stop.is_set():  # don't resurrect a live that just ended
                     self.viewer_count.emit(stream.tag, count, likes)
                 if failing:
@@ -868,12 +877,15 @@ class DataEngine(QObject):
                     live = response.json()["data"]
                     if not stop.is_set():
                         self.viewer_count.emit(stream.tag, live[0]["viewer_count"] if live else 0, -1)
+                        if live:
+                            self.stream_title.emit(stream.tag, live[0].get("title", ""))
                     if failing:
                         logger.info("[%s] Twitch viewer count works again", stream.tag)
                     failing = False
                 except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
                     if not failing:
                         logger.warning("[%s] Twitch viewer count failed: %r", stream.tag, exc)
+                        self.system_message.emit(stream.tag, stream.color, "viewer count failed, see sys_logs")
                     failing = True
                 stop.wait(VIEWER_POLL_SECONDS)
         finally:
@@ -1026,12 +1038,15 @@ class DataEngine(QObject):
                     live = channels[0]["stream"] if channels else {}
                     if not stop.is_set():
                         self.viewer_count.emit(stream.tag, live.get("viewer_count", 0) if live.get("is_live") else 0, -1)
+                        if channels:
+                            self.stream_title.emit(stream.tag, channels[0].get("stream_title") or "")
                     if failing:
                         logger.info("[%s] Kick viewer count works again", stream.tag)
                     failing = False
                 except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
                     if not failing:
                         logger.warning("[%s] Kick viewer count failed: %r", stream.tag, exc)
+                        self.system_message.emit(stream.tag, stream.color, "viewer count failed, see sys_logs")
                     failing = True
                 stop.wait(VIEWER_POLL_SECONDS)
         finally:
@@ -1125,6 +1140,7 @@ class Overlay(QWidget):
         self._streams = None
         self._counts = {}        # tag -> viewers; channel lives join on their first count
         self._likes = {}         # tag -> likes (only streams whose likes are visible)
+        self._titles = {}        # tag -> stream title (vertical / horizontal comes from it)
         self._emoji_images = {}  # resource key -> QImage (re-added after Clear)
 
         self.frame = QFrame(self)
@@ -1399,6 +1415,7 @@ class Overlay(QWidget):
         self._streams = streams
         self._counts = {s.tag: 0 for s in streams if s.video_id}
         self._likes = {}
+        self._titles = {}
         self._update_viewers_label()
         engine = DataEngine(streams, self._config["twitch_api"], self._config["kick_api"])
         self._engine = engine  # set before connecting: slots drop signals from old engines
@@ -1407,6 +1424,7 @@ class Overlay(QWidget):
         engine.system_message.connect(self._on_system_message)
         engine.viewer_count.connect(self._on_viewer_count)
         engine.stream_removed.connect(self._on_stream_removed)
+        engine.stream_title.connect(self._on_stream_title)
         engine.start()
 
     def shutdown(self):
@@ -1438,7 +1456,29 @@ class Overlay(QWidget):
         if self._from_current_engine():
             self._counts.pop(tag, None)
             self._likes.pop(tag, None)
+            self._titles.pop(tag, None)
             self._update_viewers_label()
+
+    def _on_stream_title(self, tag, title):
+        if self._from_current_engine() and self._titles.get(tag) != title:
+            self._titles[tag] = title
+            logger.info("[%s] title %r -> %s", tag, title, self._label(tag))
+            self._update_viewers_label()
+
+    def _is_vertical(self, tag):
+        return bool(_VERTICAL_TITLE.search(self._titles.get(tag, "")))
+
+    def _label(self, tag):
+        """Shown tag: YouTube Y1, Y2... -> YH<n> / YV<n> (numbered per kind); K / T -> KH, TV...
+        Unknown title counts as horizontal. Channel inputs (H / V) stay as they are."""
+        kind = "V" if self._is_vertical(tag) else "H"
+        if tag in ("K", "T"):
+            return f"{tag}{kind}"
+        if not tag.startswith("Y"):
+            return tag
+        youtube = {t for t in itertools.chain(self._counts, self._likes, self._titles, [tag]) if t.startswith("Y")}
+        same_kind = sorted((t for t in youtube if self._is_vertical(t) == (kind == "V")), key=lambda t: int(t[1:]))
+        return f"Y{kind}{same_kind.index(tag) + 1}"
 
     # ---- mode handling ------------------------------------------------------
     def set_draggable(self, draggable):
@@ -1582,6 +1622,7 @@ class Overlay(QWidget):
         self.chat.document().addResource(QTextDocument.ResourceType.ImageResource, QUrl(key), image)
 
     def add_message(self, tag, color, author, parts):
+        tag = self._label(tag)
         size = round(self._font_size * 1.3)
         body = []
         for part in parts:
@@ -1599,6 +1640,7 @@ class Overlay(QWidget):
         )
 
     def add_system(self, tag, color, text):
+        tag = self._label(tag)
         self._append(
             f'<span style="color:{color}; font-weight:700;">[{tag}]</span> '
             f'<span style="color:{SYSTEM_COLOR}; font-style:italic;">{html.escape(text)}</span>'
@@ -1611,15 +1653,21 @@ class Overlay(QWidget):
             self._add_emoji_resource(key, image)
 
     def _update_viewers_label(self):
-        breakdown = " | ".join(f"{tag}: {n:,}" for tag, n in self._counts.items())
-        text = f"👀 {sum(self._counts.values()):,}"
-        if breakdown:
-            text += f" ({breakdown})"
-        if self._likes:
-            text += f"   👍 {sum(self._likes.values()):,}"
-        self.viewers_label.setText(text)
-        lines = [f"{tag}: {n:,} watching, " + (f"{self._likes[tag]:,} likes" if tag in self._likes else "likes hidden")
-                 for tag, n in self._counts.items()]
+        # Header order: YouTube horizontal, YouTube vertical, then K, then T.
+        tags = sorted(set(self._counts) | set(self._likes), key=lambda tag: (
+            {"K": 1, "T": 2}.get(tag, 0), self._is_vertical(tag), int(tag[1:]) if tag.startswith("Y") else 0))
+
+        def row(icon, values):
+            text = f"{icon} {sum(values.values()):,}"
+            breakdown = ", ".join(f"{self._label(tag)}: {values[tag]:,}" for tag in tags if tag in values)
+            return f"{text} ({breakdown})" if breakdown else text
+
+        # Likes only exist on YouTube; Twitch and Kick have no like count.
+        self.viewers_label.setText(row("👀", self._counts) + "\n" + row("👍", self._likes))
+        lines = [f"{self._label(tag)}: {self._counts.get(tag, 0):,} watching"
+                 + (f", {self._likes[tag]:,} likes" if tag in self._likes else "")
+                 + (f" ({self._titles[tag]})" if self._titles.get(tag) else "")
+                 for tag in tags]
         self.viewers_label.setToolTip("\n".join(lines))
 
     def _append(self, fragment):
