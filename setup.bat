@@ -29,7 +29,7 @@ echo Installing packages ...
 if errorlevel 1 goto :fail
 
 echo.
-echo Setup done. Double-click run_hud.bat to start the HUD.
+echo Setup done. Double-click multistream_hud.bat to start the HUD.
 pause
 exit /b 0
 

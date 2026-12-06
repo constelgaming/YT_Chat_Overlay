@@ -57,7 +57,7 @@ cd YT_Chat_Overlay
 Then either:
 
 - **Easy way:** double-click **`setup.bat`** (makes `.venv` and installs
-  the packages), then double-click **`run_hud.bat`** and click **Yes** on the
+  the packages), then double-click **`multistream_hud.bat`** and click **Yes** on the
   admin prompt.
 - **Manual way:**
 
@@ -67,7 +67,7 @@ Then either:
   .venv\Scripts\python.exe multistream_hud.py
   ```
 
-`run_hud.bat` starts the HUD as admin with no console window. Admin rights are
+`multistream_hud.bat` starts the HUD as admin with no console window. Admin rights are
 only needed so the lock hotkey also works while a game that runs as admin has
 focus.
 
@@ -202,7 +202,7 @@ Created at runtime in `logs/`, in day folders (`YYYY-MM-DD`; a day runs
 | `multistream_hud.py` | The app |
 | `requirements.txt` | Python packages |
 | `setup.bat` | One-time setup: creates `.venv` and installs packages |
-| `run_hud.bat` | Starts the HUD as admin, without a console |
+| `multistream_hud.bat` | Starts the HUD as admin, without a console |
 | `config.example.json` | Example settings file (defaults, empty keys) |
 | `.gitignore` | Keeps personal and generated files out of git |
 | `README.md` | This guide |
@@ -222,10 +222,10 @@ Created at runtime in `logs/`, in day folders (`YYYY-MM-DD`; a day runs
 
 | Problem | Fix |
 |---|---|
-| Nothing happens on `run_hud.bat` | Check the newest file in `logs/sys_logs/`. If `.venv` is missing, run `setup.bat`. |
+| Nothing happens on `multistream_hud.bat` | Check the newest file in `logs/sys_logs/`. If `.venv` is missing, run `setup.bat`. |
 | Want to see errors live | Run `.venv\Scripts\python.exe multistream_hud.py` in a console. |
 | `No module named 'websocket'` | Run `setup.bat` again to install the new package. |
 | "chat unavailable" | The stream ended, chat is off, or the site is rate-limiting. It retries by itself; see `sys_logs`. |
 | No Twitch / Kick viewer count | `twitch_api` / `kick_api` in `config.json` need both `client_id` and `client_secret`. The Twitch app must be **Confidential**. Check `sys_logs` for "viewer count failed". |
 | Kick "chat unavailable" | Check the channel name. If it's right, Kick may have changed its chat connection; see `sys_logs`. |
-| Hotkey does nothing in game | Start with `run_hud.bat` (admin) and use borderless windowed mode. Some anti-cheat games block global hotkeys; use the tray icon there. |
+| Hotkey does nothing in game | Start with `multistream_hud.bat` (admin) and use borderless windowed mode. Some anti-cheat games block global hotkeys; use the tray icon there. |
